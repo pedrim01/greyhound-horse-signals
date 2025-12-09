@@ -181,6 +181,65 @@ def load_signals(source: str = "top3", market: str = "win", rule: str = "terceir
     return pd.DataFrame()
 
 
+
+@st.cache_data(show_spinner=False)
+def load_signals_enriched(
+    source: str = "top3",
+    market: str = "win",
+    rule: str = "terceiro_queda50",
+    signals_mtime: float = 0.0,
+) -> pd.DataFrame:
+    """
+    Carrega os sinais e faz um enriquecimento pesado (num_runners, categoria, etc.)
+    apenas uma vez, reaproveitando via cache entre interações do Streamlit.
+    O parâmetro signals_mtime é usado apenas para invalidar o cache quando o
+    arquivo de sinais for atualizado em disco.
+    """
+    df = load_signals(source=source, market=market, rule=rule)
+    if df.empty:
+        return df
+
+    # Colunas auxiliares de data/tempo
+    if "date" in df.columns and "date_dt" not in df.columns:
+        df["date_dt"] = pd.to_datetime(df["date"], errors="coerce").dt.date
+    if "race_time_iso" in df.columns and "race_ts" not in df.columns:
+        df["race_ts"] = pd.to_datetime(df["race_time_iso"], errors="coerce")
+    # Chaves de corrida
+    if "track_name" in df.columns and "race_time_iso" in df.columns:
+        df["_key_track"] = df["track_name"].astype(str).map(normalize_track_name)
+        df["_key_race"] = df["race_time_iso"].astype(str)
+    else:
+        df["_key_track"] = ""
+        df["_key_race"] = ""
+
+    # Enriquecimento: numero de corredores
+    if "num_runners" not in df.columns:
+        num_index = _build_num_runners_index()
+        if num_index:
+            num_df = pd.DataFrame(
+                [(tk, ri, n) for (tk, ri), n in num_index.items()],
+                columns=["_key_track", "_key_race", "num_runners"],
+            )
+            df = df.merge(num_df, on=["_key_track", "_key_race"], how="left")
+
+    # Enriquecimento: categoria e token
+    needs_cat = ("category" not in df.columns) or ("category_token" not in df.columns)
+    if needs_cat:
+        cat_index = _build_category_index()
+        if cat_index:
+            cat_df = pd.DataFrame(
+                [
+                    (tk, ri, info.get("letter", ""), info.get("token", ""))
+                    for (tk, ri), info in cat_index.items()
+                ],
+                columns=["_key_track", "_key_race", "category", "category_token"],
+            )
+            df = df.merge(cat_df, on=["_key_track", "_key_race"], how="left")
+
+    return df
+
+
+
 def main() -> None:
     st.set_page_config(page_title="Sinais LAY/BACK - Galgos", layout="wide")
     st.title("Sinais LAY/BACK - Estrategias Greyhounds")
@@ -261,13 +320,28 @@ def main() -> None:
 
     st.caption(f"Regra selecionada: {selected_rule_label} · Fonte de dados: {source_label}")
 
-    df = load_signals(source=source, market=market, rule=rule)
+    # Determina uma assinatura simples do arquivo de sinais (mtime) para controlar o cache
+    signals_mtime = 0.0
+    parquet_path = settings.PROCESSED_SIGNALS_DIR / f"signals_{source}_{market}_{rule}.parquet"
+    if parquet_path.exists():
+        try:
+            signals_mtime = parquet_path.stat().st_mtime
+        except Exception:
+            signals_mtime = 0.0
+    else:
+        csv_path = settings.RAW_SIGNALS_DIR / f"signals_{source}_{market}_{rule}.csv"
+        if csv_path.exists():
+            try:
+                signals_mtime = csv_path.stat().st_mtime
+            except Exception:
+                signals_mtime = 0.0
+
+    df = load_signals_enriched(source=source, market=market, rule=rule, signals_mtime=signals_mtime)
     if df.empty:
-        st.info("Nenhum sinal encontrado para a selecao. Gere antes com: python scripts/generate_greyhound_signals.py --source {src} --market {mkt} --rule {rule} --entry_type both".format(src=source, mkt=market, rule=rule))
+        st.info("Nenhum sinal encontrado para a selecao. Gere novamente os arquivos de sinais com o script de processamento.")
         return
 
     df_filtered = df.copy()
-
     # Filtros (sem ratio; regra fixa >50%)
     col_f1, col_f2, col_f3 = st.columns(3)
     with col_f1:
@@ -561,17 +635,42 @@ def main() -> None:
                 format="%.0f",
             )
         filt = filt[filt["leader_volume_share_pct"].fillna(0) >= float(leader_min)]
-    # Enriquecimento: categoria por corrida (A/B/D etc.)
-    cat_index = _build_category_index()
-    if not filt.empty:
-        filt["_key_track"] = filt["track_name"].astype(str).map(normalize_track_name)
-        filt["_key_race"] = filt["race_time_iso"].astype(str)
-        filt["category"] = filt.apply(lambda r: (cat_index.get((r["_key_track"], r["_key_race"]), {}) or {}).get("letter", ""), axis=1)
-        filt["category_token"] = filt.apply(lambda r: (cat_index.get((r["_key_track"], r["_key_race"]), {}) or {}).get("token", ""), axis=1)
-        # Ordena letras (facilita UI)
-        cat_letters = sorted([c for c in filt["category"].dropna().unique().tolist() if isinstance(c, str) and c])
+        # Enriquecimento: categoria por corrida (A/B/D etc.)
+    # Se o DataFrame já veio com as colunas de categoria, reaproveitamos diretamente.
+    if ("category" in filt.columns) and ("category_token" in filt.columns):
+        if not filt.empty:
+            cat_letters = sorted(
+                [
+                    c
+                    for c in filt["category"].dropna().unique().tolist()
+                    if isinstance(c, str) and c
+                ]
+            )
+        else:
+            cat_letters = []
     else:
-        cat_letters = []
+        cat_index = _build_category_index()
+        if not filt.empty:
+            filt["_key_track"] = filt["track_name"].astype(str).map(normalize_track_name)
+            filt["_key_race"] = filt["race_time_iso"].astype(str)
+            filt["category"] = filt.apply(
+                lambda r: (cat_index.get((str(r["_key_track"]), str(r["_key_race"])), {}) or {}).get("letter", ""),
+                axis=1,
+            )
+            filt["category_token"] = filt.apply(
+                lambda r: (cat_index.get((str(r["_key_track"]), str(r["_key_race"])), {}) or {}).get("token", ""),
+                axis=1,
+            )
+            # Ordena letras (facilita UI)
+            cat_letters = sorted(
+                [
+                    c
+                    for c in filt["category"].dropna().unique().tolist()
+                    if isinstance(c, str) and c
+                ]
+            )
+        else:
+            cat_letters = []
     if sel_tracks:
         filt = filt[filt["track_name"].isin(sel_tracks)]
     # Regra principal terceiro_queda50: diferenca > 50% em relacao ao vol3
